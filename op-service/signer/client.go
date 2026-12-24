@@ -48,6 +48,10 @@ func NewSignerClient(logger log.Logger, endpoint string, headers http.Header, tl
 			logger.Error("failed to start certman watcher", "err", err)
 			return nil, err
 		}
+		// Watch only logs a certificate that it cannot load.
+		if _, err := cm.GetClientCertificate(nil); err != nil {
+			return nil, err
+		}
 
 		httpClient = &http.Client{
 			Transport: &http.Transport{
