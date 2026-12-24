@@ -843,6 +843,32 @@ func TestTxMgrFindsReceiptWithoutSendConfirmation(t *testing.T) {
 	}
 }
 
+// TestTxMgrKeepsKnownTransaction asserts that Send does not report a transaction as missing from the mempool
+// when the node's only answer is that it already has it.
+func TestTxMgrKeepsKnownTransaction(t *testing.T) {
+	t.Parallel()
+
+	cfg := configWithNumConfs(1)
+	cfg.ResubmissionTimeout.Store(int64(100 * time.Millisecond))
+	cfg.TxNotInMempoolTimeout = 150 * time.Millisecond
+	h := newTestHarnessWithConfig(t, cfg)
+
+	sends := 0
+	h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+		sends++
+		if sends == 4 { // after TxNotInMempoolTimeout
+			txHash := tx.Hash()
+			h.backend.mine(&txHash, tx.GasFeeCap(), nil)
+		}
+		return txpool.ErrAlreadyKnown
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := h.mgr.Send(ctx, h.createTxCandidate())
+	require.NoError(t, err)
+}
+
 // TestTxMgrAbortsWhenNonceIsUsed asserts that Send gives up when another transaction used its nonce, also when
 // the node's first answer was lost.
 func TestTxMgrAbortsWhenNonceIsUsed(t *testing.T) {
