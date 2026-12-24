@@ -877,6 +877,8 @@ type GossipTopicInfo interface {
 type GossipOut interface {
 	GossipTopicInfo
 	PublishL2Payload(ctx context.Context, msg *eth.ExecutionPayloadEnvelope, signer Signer) error
+	SignL2Payload(ctx context.Context, msg *eth.ExecutionPayloadEnvelope, signer Signer) (*[65]byte, error)
+	PublishSignedL2Payload(ctx context.Context, msg *eth.ExecutionPayloadEnvelope, signature *[65]byte) error
 	PublishL2RequestResponse(ctx context.Context, msg *eth.ExecutionPayloadEnvelope, signer Signer) error
 	PublishL2Request(ctx context.Context, hash common.Hash) error            // TODO: add signer, sign request
 	PublishL2EndOfSequencingRequest(ctx context.Context, epoch uint64) error // TODO: add signer, sign request
@@ -959,9 +961,20 @@ func (p *publisher) PreconfBlocksTopicV1Peers() []peer.ID {
 }
 
 func (p *publisher) PublishL2Payload(ctx context.Context, envelope *eth.ExecutionPayloadEnvelope, signer Signer) error {
+	signature, err := p.SignL2Payload(ctx, envelope, signer)
+	if err != nil {
+		return err
+	}
+	return p.PublishSignedL2Payload(ctx, envelope, signature)
+}
+
+// CHANGE(taiko): sign the message that carries the envelope without publishing it, so that the caller can check
+// that the block may still be published after a slow signer answered. The signature is the one that
+// PublishSignedL2Payload takes, not envelope.Signature.
+func (p *publisher) SignL2Payload(ctx context.Context, envelope *eth.ExecutionPayloadEnvelope, signer Signer) (*[65]byte, error) {
 	var payloadBuf bytes.Buffer
 	if _, err := envelope.MarshalSSZ(&payloadBuf); err != nil {
-		return fmt.Errorf("encode envelope (no sig): %w", err)
+		return nil, fmt.Errorf("encode envelope (no sig): %w", err)
 	}
 
 	sigBytes, err := signer.Sign(
@@ -971,19 +984,19 @@ func (p *publisher) PublishL2Payload(ctx context.Context, envelope *eth.Executio
 		payloadBuf.Bytes(),
 	)
 	if err != nil {
-		return fmt.Errorf("sign execution payload: %w", err)
+		return nil, fmt.Errorf("sign execution payload: %w", err)
 	}
-	if len(sigBytes) != expectedSigLen {
-		return fmt.Errorf("invalid signature length %d, want %d", len(sigBytes), expectedSigLen)
-	}
+	return sigBytes, nil
+}
 
-	// CHANGE(taiko): now we have the envelope with the signature, encode it
+// CHANGE(taiko): publish an envelope with the signature that SignL2Payload returned for it.
+func (p *publisher) PublishSignedL2Payload(ctx context.Context, envelope *eth.ExecutionPayloadEnvelope, signature *[65]byte) error {
 	var fullBuf bytes.Buffer
 	if _, err := envelope.MarshalSSZ(&fullBuf); err != nil {
 		return fmt.Errorf("encode envelope (with sig): %w", err)
 	}
 
-	wireMsg := append(sigBytes[:], fullBuf.Bytes()...)
+	wireMsg := append(signature[:], fullBuf.Bytes()...)
 
 	out := snappy.Encode(nil, wireMsg)
 

@@ -34,7 +34,9 @@ func NewSignerClient(logger log.Logger, endpoint string, headers http.Header, tl
 			return nil, fmt.Errorf("failed to read tls.ca: %w", err)
 		}
 		caCertPool := x509.NewCertPool()
-		caCertPool.AppendCertsFromPEM(caCert)
+		if !caCertPool.AppendCertsFromPEM(caCert) {
+			return nil, fmt.Errorf("no certificate in tls.ca %s", tlsConfig.TLSCaCert)
+		}
 
 		// certman watches for newer client certifictes and automatically reloads them
 		cm, err := certman.New(logger, tlsConfig.TLSCert, tlsConfig.TLSKey)
@@ -46,15 +48,17 @@ func NewSignerClient(logger log.Logger, endpoint string, headers http.Header, tl
 			logger.Error("failed to start certman watcher", "err", err)
 			return nil, err
 		}
+		// Watch only logs a certificate that it cannot load.
+		if _, err := cm.GetClientCertificate(nil); err != nil {
+			return nil, err
+		}
 
 		httpClient = &http.Client{
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{
-					MinVersion: tls.VersionTLS13,
-					RootCAs:    caCertPool,
-					GetClientCertificate: func(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-						return cm.GetCertificate(nil)
-					},
+					MinVersion:           tls.VersionTLS13,
+					RootCAs:              caCertPool,
+					GetClientCertificate: cm.GetClientCertificate,
 				},
 			},
 		}

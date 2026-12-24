@@ -31,7 +31,8 @@ type SendState struct {
 	txInMempoolDeadline time.Time // deadline to abort at if no transactions are in the mempool
 
 	// Counts of the different types of errors
-	successFullPublishCount   uint64 // nil error => tx made it to the mempool
+	successFullPublishCount   uint64 // nil error or already known => tx made it to the mempool
+	mayBePublished            bool   // unclear error, such as a timeout => tx may have made it to the mempool
 	safeAbortNonceTooLowCount uint64 // nonce too low error
 
 	// Whether any attempt to send the tx resulted in ErrAlreadyReserved
@@ -71,13 +72,27 @@ func (s *SendState) ProcessSendError(err error) {
 
 	// Record the type of error
 	switch {
-	case err == nil:
+	case err == nil || errStringMatch(err, txpool.ErrAlreadyKnown):
 		s.successFullPublishCount++
 	case errStringMatch(err, core.ErrNonceTooLow):
 		s.nonceTooLowCount++
 	case errStringMatch(err, txpool.ErrAlreadyReserved):
 		s.alreadyReserved = true
+	case !isRejection(err):
+		s.mayBePublished = true
 	}
+}
+
+// isRejection returns true if err says that the node did not take the transaction.
+func isRejection(err error) bool {
+	for _, rejection := range []error{
+		core.ErrNonceTooLow, txpool.ErrAlreadyReserved, txpool.ErrReplaceUnderpriced, txpool.ErrUnderpriced,
+	} {
+		if errStringMatch(err, rejection) {
+			return true
+		}
+	}
+	return false
 }
 
 // TxMined records that the txn with txnHash has been mined and is await
@@ -123,8 +138,8 @@ func (s *SendState) CriticalError() error {
 	case s.nonceTooLowCount >= s.safeAbortNonceTooLowCount:
 		// we have exceeded the nonce too low count
 		return core.ErrNonceTooLow
-	case s.successFullPublishCount == 0 && s.nonceTooLowCount > 0:
-		// A nonce too low error before successfully publishing any transaction means the tx will
+	case s.successFullPublishCount == 0 && !s.mayBePublished && s.nonceTooLowCount > 0:
+		// A nonce too low error before any transaction can have been published means the tx will
 		// need a different nonce, which we can force by returning error.
 		return core.ErrNonceTooLow
 	case s.successFullPublishCount == 0 && s.now().After(s.txInMempoolDeadline):
