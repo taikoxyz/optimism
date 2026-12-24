@@ -972,6 +972,61 @@ func TestTxMgrFindsVersionReportedAsUnderpriced(t *testing.T) {
 	}
 }
 
+// slowReceipts is a backend that takes some time to answer each receipt query.
+type slowReceipts struct {
+	*mockBackend
+	delay time.Duration
+}
+
+func (b slowReceipts) TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(b.delay):
+		return b.mockBackend.TransactionReceipt(ctx, txHash)
+	}
+}
+
+// TestTxMgrFindsReceiptOfAnyVersionWithSlowQueries asserts that the look before giving up has time for each version
+// that was sent, when the network timeout is too short for two receipt queries in a row.
+func TestTxMgrFindsReceiptOfAnyVersionWithSlowQueries(t *testing.T) {
+	t.Parallel()
+
+	for _, minedSend := range []int{1, 3, 5} {
+		t.Run(fmt.Sprintf("version %d", minedSend), func(t *testing.T) {
+			t.Parallel()
+
+			// The receipt waiters never look, so only the look before giving up can find the receipt.
+			cfg := configWithNumConfs(1)
+			cfg.ReceiptQueryInterval = time.Hour
+			cfg.ResubmissionTimeout.Store(int64(20 * time.Millisecond))
+			cfg.NetworkTimeout = 400 * time.Millisecond
+			h := newTestHarnessWithConfig(t, cfg)
+			h.mgr.backend = slowReceipts{mockBackend: h.backend, delay: 250 * time.Millisecond}
+
+			var mined common.Hash
+			sends := 0
+			h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+				if mined != (common.Hash{}) {
+					return core.ErrNonceTooLow
+				}
+				sends++
+				if sends == minedSend {
+					mined = tx.Hash()
+					h.backend.mine(&mined, tx.GasFeeCap(), nil)
+				}
+				return context.DeadlineExceeded
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			receipt, err := h.mgr.Send(ctx, h.createTxCandidate())
+			require.NoError(t, err)
+			require.Equal(t, mined, receipt.TxHash)
+		})
+	}
+}
+
 // TestTxMgrMempoolDeadline asserts that Send waits for the receipt of a version that it sent past the mempool
 // deadline when the answer to that send was lost, and that it gives up when there is no receipt.
 func TestTxMgrMempoolDeadline(t *testing.T) {
