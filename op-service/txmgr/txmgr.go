@@ -777,6 +777,8 @@ func (m *SimpleTxManager) queryReceipt(ctx context.Context, txHash common.Hash, 
 		sendState.TxNotMined(txHash)
 		m.l.Trace("Transaction not yet mined", "tx", txHash)
 		return nil
+	} else if errors.Is(err, context.Canceled) {
+		return nil // nobody needs the answer anymore, so this is not an RPC error
 	} else if err != nil {
 		m.metr.RPCError()
 		m.l.Info("Receipt retrieval failed", "tx", txHash, "err", err)
@@ -792,7 +794,9 @@ func (m *SimpleTxManager) queryReceipt(ctx context.Context, txHash common.Hash, 
 
 	txHeight := receipt.BlockNumber.Uint64()
 	tip, err := m.backend.HeaderByNumber(ctx, nil)
-	if err != nil {
+	if errors.Is(err, context.Canceled) {
+		return nil
+	} else if err != nil {
 		m.metr.RPCError()
 		m.l.Error("Unable to fetch tip", "err", err)
 		return nil
