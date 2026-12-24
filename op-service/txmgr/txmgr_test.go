@@ -762,6 +762,41 @@ func TestTxMgrBumpsFeesAfterSignerFails(t *testing.T) {
 	require.Greater(t, receipt.GasUsed, gasFeeCap.Uint64())
 }
 
+// TestTxMgrBumpsFeesAfterLostAnswer asserts that the tx manager bumps the fees of a transaction that the
+// node accepted, although the node's answer was lost.
+func TestTxMgrBumpsFeesAfterLostAnswer(t *testing.T) {
+	t.Parallel()
+
+	cfg := configWithNumConfs(1)
+	cfg.ResubmissionTimeout.Store(int64(100 * time.Millisecond))
+	h := newTestHarnessWithConfig(t, cfg)
+
+	// The mempool accepts each transaction once. Only the bumped fees get one mined.
+	known := make(map[common.Hash]bool)
+	h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+		txHash := tx.Hash()
+		if known[txHash] {
+			return txpool.ErrAlreadyKnown
+		}
+		known[txHash] = true
+		if len(known) == 1 {
+			return errors.New("connection reset by peer")
+		}
+		if h.gasPricer.shouldMine(tx.GasFeeCap()) {
+			h.backend.mine(&txHash, tx.GasFeeCap(), nil)
+		}
+		return nil
+	})
+
+	gasTipCap, gasFeeCap, _ := h.gasPricer.sample()
+	tx := types.NewTx(&types.DynamicFeeTx{GasTipCap: gasTipCap, GasFeeCap: gasFeeCap})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	receipt, err := h.mgr.sendTx(ctx, tx)
+	require.NoError(t, err)
+	require.Greater(t, receipt.GasUsed, gasFeeCap.Uint64())
+}
+
 // TestTxMgrOnlyOnePublicationSucceeds asserts that the tx manager will return a
 // receipt so long as at least one of the publications is able to succeed with a
 // simulated failure.
