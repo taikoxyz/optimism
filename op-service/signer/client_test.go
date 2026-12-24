@@ -2,7 +2,6 @@ package signer
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/pem"
 	"math/big"
 	"net/http/httptest"
@@ -53,7 +52,6 @@ func TestSignBlockPayloadOfLargeBlock(t *testing.T) {
 // CA fails with an error that says so.
 func TestNewSignerClientReportsUnusableTLSFiles(t *testing.T) {
 	server := newFakeSigner(t)
-	server.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
 	server.StartTLS()
 
 	dir := t.TempDir()
