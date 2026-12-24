@@ -29,6 +29,7 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsub_pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
+	mocknet "github.com/libp2p/go-libp2p/p2p/net/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -256,6 +257,53 @@ func createEnvelope(h *common.Hash, w types.Withdrawals, excessGas, gasUsed *uin
 		ExecutionPayload:      createExecutionPayload(w, excessGas, gasUsed),
 		ParentBeaconBlockRoot: h,
 	}
+}
+
+// TestPublishSignedL2Payload asserts that a block signed with SignL2Payload can be published later, and that
+// nothing is published while it is signed.
+func TestPublishSignedL2Payload(t *testing.T) {
+	ctx := context.Background()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	host, err := mocknet.New().GenPeer()
+	require.NoError(t, err)
+	ps, err := pubsub.NewGossipSub(ctx, host)
+	require.NoError(t, err)
+
+	received := make(chan *eth.ExecutionPayloadEnvelope, 1)
+	gossip, err := JoinGossip(
+		host.ID(), ps, testlog.Logger(t, log.LevelCrit),
+		&rollup.Config{Taiko: true, L2ChainID: big.NewInt(100)},
+		&testutils.MockRuntimeConfig{P2PSeqAddress: crypto.PubkeyToAddress(key.PublicKey)},
+		&mockGossipIn{OnUnsafeL2PayloadFn: func(_ context.Context, _ peer.ID, msg *eth.ExecutionPayloadEnvelope) error {
+			received <- msg
+			return nil
+		}},
+	)
+	require.NoError(t, err)
+	defer gossip.Close()
+
+	envelope := createEnvelope(nil, nil, nil, nil)
+	envelope.ExecutionPayload.Withdrawals = nil
+	envelope.ExecutionPayload.BlockNumber = 1
+	envelope.ExecutionPayload.BlockHash = common.Hash{1}
+	envelope.ExecutionPayload.FeeRecipient = common.Address{1}
+	envelope.ExecutionPayload.Transactions = []eth.Data{{1}}
+
+	signature, err := gossip.SignL2Payload(ctx, envelope, NewLocalSigner(key))
+	require.NoError(t, err)
+	require.Never(t, func() bool { return len(received) > 0 }, 200*time.Millisecond, 20*time.Millisecond)
+
+	require.NoError(t, gossip.PublishSignedL2Payload(ctx, envelope, signature))
+	select {
+	case msg := <-received:
+		require.Equal(t, envelope.ExecutionPayload.BlockHash, msg.ExecutionPayload.BlockHash)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the block was not published")
+	}
+
+	envelope.ExecutionPayload.BlockNumber = 2
+	require.Error(t, gossip.PublishSignedL2Payload(ctx, envelope, signature), "signature of another block")
 }
 
 // TestBlockValidator does some very basic tests of the p2p block validation logic
