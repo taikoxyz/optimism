@@ -750,16 +750,22 @@ func (m *SimpleTxManager) waitMined(ctx context.Context, tx *types.Transaction, 
 }
 
 // findReceipt looks once for the receipt of each version that was sent, and returns the one that has passed the
-// confirmation depth, if any. All queries together take at most the network timeout.
+// confirmation depth, if any. It queries all versions at once, so that a slow query takes no time from the others.
 func (m *SimpleTxManager) findReceipt(ctx context.Context, sent map[common.Hash]time.Time, sendState *SendState) *types.Receipt {
-	ctx, cancel := context.WithTimeout(ctx, m.cfg.NetworkTimeout)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	receipts := make(chan *types.Receipt)
 	for txHash := range sent {
-		if receipt := m.queryReceipt(ctx, txHash, sendState); receipt != nil {
-			return receipt
+		go func() { receipts <- m.queryReceipt(ctx, txHash, sendState) }()
+	}
+	var confirmed *types.Receipt
+	for range sent {
+		if receipt := <-receipts; receipt != nil {
+			confirmed = receipt
+			cancel() // the other queries are not needed anymore
 		}
 	}
-	return nil
+	return confirmed
 }
 
 // queryReceipt queries for the receipt and returns the receipt if it has passed the confirmation depth
