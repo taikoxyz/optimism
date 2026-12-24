@@ -143,10 +143,15 @@ func (cm *CertMan) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate,
 }
 
 // GetClientCertificate returns the loaded certificate for use by
-// the GetClientCertificate field in tls.Config.
+// the GetClientCertificate field in tls.Config. Before the first
+// successful load it returns an error, because crypto/tls panics on
+// a nil certificate here.
 func (cm *CertMan) GetClientCertificate(hello *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
+	if cm.keyPair == nil {
+		return nil, fmt.Errorf("certman: no certificate loaded from %s and %s", cm.certFile, cm.keyFile)
+	}
 	return cm.keyPair, nil
 }
 
