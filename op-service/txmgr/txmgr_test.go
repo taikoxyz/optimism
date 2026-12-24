@@ -906,7 +906,9 @@ func TestTxMgrFindsOwnTransactionBehindNonceTooLow(t *testing.T) {
 		t.Run(version, func(t *testing.T) {
 			t.Parallel()
 
+			// The receipt waiters never look, so only the look before giving up can find the receipt.
 			cfg := configWithNumConfs(1)
+			cfg.ReceiptQueryInterval = time.Hour
 			cfg.ResubmissionTimeout.Store(int64(100 * time.Millisecond))
 			h := newTestHarnessWithConfig(t, cfg)
 
@@ -930,6 +932,43 @@ func TestTxMgrFindsOwnTransactionBehindNonceTooLow(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, mined, receipt.TxHash)
 		})
+	}
+}
+
+// TestTxMgrFindsVersionReportedAsUnderpriced asserts that Send returns the receipt of a mined version whose send
+// was answered with an underpriced error, which makes the tx manager replace that version at once. A backend with
+// several endpoints can answer this way: one endpoint takes the transaction, and the next one refuses it.
+func TestTxMgrFindsVersionReportedAsUnderpriced(t *testing.T) {
+	t.Parallel()
+
+	replacementAnswers := map[string]error{"accepted": nil, "nonce too low": core.ErrNonceTooLow}
+	for _, answer := range []error{txpool.ErrUnderpriced, txpool.ErrReplaceUnderpriced} {
+		for name, replacementAnswer := range replacementAnswers {
+			t.Run(answer.Error()+"/replacement "+name, func(t *testing.T) {
+				t.Parallel()
+
+				// Nothing is sent after the replacement.
+				cfg := configWithNumConfs(1)
+				cfg.ResubmissionTimeout.Store(int64(time.Hour))
+				h := newTestHarnessWithConfig(t, cfg)
+
+				var first common.Hash
+				h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+					if first != (common.Hash{}) {
+						return replacementAnswer
+					}
+					first = tx.Hash()
+					h.backend.mine(&first, tx.GasFeeCap(), nil)
+					return answer
+				})
+
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				receipt, err := h.mgr.Send(ctx, h.createTxCandidate())
+				require.NoError(t, err)
+				require.Equal(t, first, receipt.TxHash)
+			})
+		}
 	}
 }
 
