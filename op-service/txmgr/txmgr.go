@@ -563,6 +563,7 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 	resubmissionTimeout := m.GetBumpFeeRetryTime()
 	ticker := time.NewTicker(resubmissionTimeout)
 	defer ticker.Stop()
+	watched := make(map[common.Hash]bool) // the versions of the transaction with a receipt waiter
 
 	for {
 		if !sendState.IsWaitingForConfirmation() {
@@ -571,13 +572,15 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 				m.txLogger(tx, false).Warn("TxManager closed, aborting transaction submission")
 				return nil, ErrClosed
 			}
-			var published bool
-			if tx, published = m.publishTx(ctx, tx, sendState); published {
+			var maybePublished bool
+			if tx, maybePublished = m.publishTx(ctx, tx, sendState); maybePublished && !watched[tx.Hash()] {
+				watched[tx.Hash()] = true
 				wg.Add(1)
-				go func() {
+				// A later fee bump changes tx, so each waiter gets its own version.
+				go func(tx *types.Transaction) {
 					defer wg.Done()
 					m.waitForTx(ctx, tx, sendState, receiptChan)
-				}()
+				}(tx)
 			}
 		}
 		if err := sendState.CriticalError(); err != nil {
@@ -602,7 +605,8 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 
 // publishTx publishes the transaction to the transaction pool. If it receives any underpriced errors
 // it will bump the fees and retry.
-// Returns the latest fee bumped tx, and a boolean indicating whether the tx was sent or not
+// Returns the latest fee bumped tx, and a boolean that is false only if the node cannot have that tx. After an
+// unclear answer, such as a timeout, it may have it.
 func (m *SimpleTxManager) publishTx(ctx context.Context, tx *types.Transaction, sendState *SendState) (*types.Transaction, bool) {
 	l := m.txLogger(tx, true)
 
@@ -685,7 +689,7 @@ func (m *SimpleTxManager) publishTx(ctx context.Context, tx *types.Transaction, 
 			m.metr.TxPublished("unknown_error")
 		}
 
-		return tx, false
+		return tx, !isRejection(err)
 	}
 }
 
