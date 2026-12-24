@@ -564,16 +564,17 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 	ticker := time.NewTicker(resubmissionTimeout)
 	defer ticker.Stop()
 	watched := make(map[common.Hash]bool) // the versions of the transaction with a receipt waiter
+	lastVersion := false                  // the mempool deadline has passed, so send no other version
 
 	for {
-		if !sendState.IsWaitingForConfirmation() {
+		var maybePublished bool
+		if !sendState.IsWaitingForConfirmation() && !lastVersion {
 			if m.closed.Load() {
 				// the tx manager closed and no txs are waiting to be confirmed, give up
 				m.txLogger(tx, false).Warn("TxManager closed, aborting transaction submission")
 				return nil, ErrClosed
 			}
-			var maybePublished bool
-			if tx, maybePublished = m.publishTx(ctx, tx, sendState); maybePublished && !watched[tx.Hash()] {
+			if tx, maybePublished = m.publishTx(ctx, tx, sendState); !watched[tx.Hash()] {
 				watched[tx.Hash()] = true
 				wg.Add(1)
 				// A later fee bump changes tx, so each waiter gets its own version.
@@ -583,7 +584,17 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 				}(tx)
 			}
 		}
-		if err := sendState.CriticalError(); err != nil {
+		err := sendState.CriticalError()
+		if err != nil {
+			// The nonce may be used by this very transaction, so look for its receipt before giving up.
+			m.queryReceipt(ctx, tx.Hash(), sendState)
+			err = sendState.CriticalError()
+		}
+		if errors.Is(err, ErrMempoolDeadlineExpired) && maybePublished {
+			// The node may have the version that was just sent. Wait one more interval for its receipt.
+			lastVersion = true
+			ticker.Reset(resubmissionTimeout)
+		} else if err != nil {
 			m.txLogger(tx, false).Warn("Aborting transaction submission", "err", err)
 			return nil, fmt.Errorf("aborted tx send due to critical error: %w", err)
 		}
