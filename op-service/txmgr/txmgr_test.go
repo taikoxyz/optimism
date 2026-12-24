@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -720,6 +721,45 @@ func TestTxMgr_SigningFails(t *testing.T) {
 	tx, err = h.mgr.craftTx(context.Background(), candidate)
 	require.Nil(t, err)
 	require.Equal(t, lastNonce+1, tx.Nonce())
+}
+
+// TestTxMgrBumpsFeesAfterSignerFails asserts that a signer that fails during one fee bump does not
+// stop the tx manager from bumping the fees again.
+func TestTxMgrBumpsFeesAfterSignerFails(t *testing.T) {
+	t.Parallel()
+
+	cfg := configWithNumConfs(1)
+	cfg.ResubmissionTimeout.Store(int64(100 * time.Millisecond))
+	var signCalls atomic.Int32
+	cfg.Signer = func(ctx context.Context, from common.Address, tx *types.Transaction) (*types.Transaction, error) {
+		if signCalls.Add(1) == 1 {
+			return nil, errors.New("signer error")
+		}
+		return tx, nil
+	}
+	h := newTestHarnessWithConfig(t, cfg)
+
+	// The mempool accepts each transaction once. Only the bumped fees get one mined.
+	known := make(map[common.Hash]bool)
+	h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+		txHash := tx.Hash()
+		if known[txHash] {
+			return txpool.ErrAlreadyKnown
+		}
+		known[txHash] = true
+		if h.gasPricer.shouldMine(tx.GasFeeCap()) {
+			h.backend.mine(&txHash, tx.GasFeeCap(), nil)
+		}
+		return nil
+	})
+
+	gasTipCap, gasFeeCap, _ := h.gasPricer.sample()
+	tx := types.NewTx(&types.DynamicFeeTx{GasTipCap: gasTipCap, GasFeeCap: gasFeeCap})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	receipt, err := h.mgr.sendTx(ctx, tx)
+	require.NoError(t, err)
+	require.Greater(t, receipt.GasUsed, gasFeeCap.Uint64())
 }
 
 // TestTxMgrOnlyOnePublicationSucceeds asserts that the tx manager will return a
