@@ -1027,6 +1027,125 @@ func TestTxMgrFindsReceiptOfAnyVersionWithSlowQueries(t *testing.T) {
 	}
 }
 
+// rpcErrorCounter counts the RPC errors that the tx manager reports.
+type rpcErrorCounter struct {
+	metrics.NoopTxMetrics
+	count atomic.Int32
+}
+
+func (c *rpcErrorCounter) RPCError() { c.count.Add(1) }
+
+// TestTxMgrCountsRPCErrorsOfReceiptQueries asserts that a receipt query that is cancelled because another one found
+// the receipt does not count as an RPC error, and that a query that times out does.
+func TestTxMgrCountsRPCErrorsOfReceiptQueries(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name      string
+		mined     bool
+		rpcErrors int32
+	}{{"cancelled", true, 0}, {"timed out", false, 2}} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// The receipt waiters never look, so only the look before giving up queries the receipts.
+			cfg := configWithNumConfs(1)
+			cfg.ReceiptQueryInterval = time.Hour
+			cfg.NetworkTimeout = 200 * time.Millisecond
+			h := newTestHarnessWithConfig(t, cfg)
+			counter := new(rpcErrorCounter)
+			h.mgr.metr = counter
+
+			// The first version is replaced at once. Only the query of a mined version gets an answer.
+			var mined common.Hash
+			h.mgr.backend = hangingReceipts{mockBackend: h.backend, answered: &mined}
+			sends := 0
+			h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+				sends++
+				if sends == 1 {
+					return txpool.ErrUnderpriced
+				}
+				if tt.mined {
+					mined = tx.Hash()
+					h.backend.mine(&mined, tx.GasFeeCap(), nil)
+				}
+				return core.ErrNonceTooLow
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := h.mgr.Send(ctx, h.createTxCandidate())
+			if tt.mined {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, core.ErrNonceTooLow)
+			}
+			require.Equal(t, tt.rpcErrors, counter.count.Load())
+		})
+	}
+}
+
+// hangingReceipts is a backend that answers the receipt query of one transaction only.
+type hangingReceipts struct {
+	*mockBackend
+	answered *common.Hash
+}
+
+func (b hangingReceipts) TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error) {
+	if txHash != *b.answered {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return b.mockBackend.TransactionReceipt(ctx, txHash)
+}
+
+// TestTxMgrCountsNoRPCErrorWhenCallerCancels asserts that a chain tip query that the caller of Send cancels does not
+// count as an RPC error.
+func TestTxMgrCountsNoRPCErrorWhenCallerCancels(t *testing.T) {
+	t.Parallel()
+
+	cfg := configWithNumConfs(1)
+	cfg.NetworkTimeout = time.Minute
+	h := newTestHarnessWithConfig(t, cfg)
+	counter := new(rpcErrorCounter)
+	h.mgr.metr = counter
+	tip := hangingTip{mockBackend: h.backend, hang: new(atomic.Bool), asked: make(chan struct{})}
+	h.mgr.backend = tip
+	h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+		txHash := tx.Hash()
+		h.backend.mine(&txHash, tx.GasFeeCap(), nil)
+		tip.hang.Store(true)
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-tip.asked
+		cancel()
+	}()
+	_, err := h.mgr.Send(ctx, h.createTxCandidate())
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, counter.count.Load())
+}
+
+// hangingTip is a backend that stops answering queries of the chain tip once hang is set. It closes asked at the
+// first of them.
+type hangingTip struct {
+	*mockBackend
+	hang  *atomic.Bool
+	asked chan struct{}
+}
+
+func (b hangingTip) HeaderByNumber(ctx context.Context, number *big.Int) (*types.Header, error) {
+	if b.hang.Load() {
+		close(b.asked)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return b.mockBackend.HeaderByNumber(ctx, number)
+}
+
 // TestTxMgrMempoolDeadline asserts that Send waits for the receipt of a version that it sent past the mempool
 // deadline when the answer to that send was lost, and that it gives up when there is no receipt.
 func TestTxMgrMempoolDeadline(t *testing.T) {
