@@ -896,6 +896,85 @@ func TestTxMgrAbortsWhenNonceIsUsed(t *testing.T) {
 	}
 }
 
+// TestTxMgrFindsOwnTransactionBehindNonceTooLow asserts that Send returns the receipt of its own mined
+// transaction when the answer to the send is only that the nonce is used. A backend with several endpoints can
+// answer this way: one endpoint takes the transaction, and the next one already sees it in a block.
+func TestTxMgrFindsOwnTransactionBehindNonceTooLow(t *testing.T) {
+	t.Parallel()
+
+	for minedSend, version := range []string{"first version", "bumped version"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := configWithNumConfs(1)
+			cfg.ResubmissionTimeout.Store(int64(100 * time.Millisecond))
+			h := newTestHarnessWithConfig(t, cfg)
+
+			var mined common.Hash
+			sends := 0
+			h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+				sends++
+				if sends <= minedSend {
+					return context.DeadlineExceeded
+				}
+				if mined == (common.Hash{}) {
+					mined = tx.Hash()
+					h.backend.mine(&mined, tx.GasFeeCap(), nil)
+				}
+				return core.ErrNonceTooLow
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			receipt, err := h.mgr.Send(ctx, h.createTxCandidate())
+			require.NoError(t, err)
+			require.Equal(t, mined, receipt.TxHash)
+		})
+	}
+}
+
+// TestTxMgrMempoolDeadline asserts that Send waits for the receipt of a version that it sent past the mempool
+// deadline when the answer to that send was lost, and that it gives up when there is no receipt.
+func TestTxMgrMempoolDeadline(t *testing.T) {
+	t.Parallel()
+
+	for name, taken := range map[string]bool{"last version taken": true, "no version taken": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := configWithNumConfs(1)
+			cfg.ResubmissionTimeout.Store(int64(100 * time.Millisecond))
+			cfg.TxNotInMempoolTimeout = 250 * time.Millisecond
+			h := newTestHarnessWithConfig(t, cfg)
+
+			var last common.Hash
+			sends := 0
+			h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+				sends++
+				if sends == 4 { // the first one past TxNotInMempoolTimeout
+					last = tx.Hash()
+					time.Sleep(70 * time.Millisecond) // the answer does not arrive in time
+					if taken {
+						time.AfterFunc(60*time.Millisecond, func() { h.backend.mine(&last, tx.GasFeeCap(), nil) })
+					}
+				}
+				return context.DeadlineExceeded
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			receipt, err := h.mgr.Send(ctx, h.createTxCandidate())
+			require.Equal(t, 4, sends)
+			if !taken {
+				require.ErrorIs(t, err, ErrMempoolDeadlineExpired)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, last, receipt.TxHash)
+		})
+	}
+}
+
 // TestTxMgrWaitsForVersionReplacedAtOnce asserts that Send returns the receipt of a version that the next one
 // replaced right after its send. The race detector sees when both share a variable.
 func TestTxMgrWaitsForVersionReplacedAtOnce(t *testing.T) {
