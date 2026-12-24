@@ -563,8 +563,27 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 	resubmissionTimeout := m.GetBumpFeeRetryTime()
 	ticker := time.NewTicker(resubmissionTimeout)
 	defer ticker.Stop()
-	watched := make(map[common.Hash]bool) // the versions of the transaction with a receipt waiter
-	lastVersion := false                  // the mempool deadline has passed, so send no other version
+	sent := make(map[common.Hash]time.Time) // the versions of the transaction, and when each was first sent
+	lastVersion := false                    // the mempool deadline has passed, so send no other version
+
+	// watch starts a receipt waiter for a version that was sent.
+	watch := func(tx *types.Transaction) {
+		if _, ok := sent[tx.Hash()]; ok {
+			return
+		}
+		sent[tx.Hash()] = time.Now()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m.waitForTx(ctx, tx, sendState, receiptChan)
+		}()
+	}
+	confirmed := func(receipt *types.Receipt) (*types.Receipt, error) {
+		m.metr.RecordTxConfirmationLatency(time.Since(sent[receipt.TxHash]).Milliseconds())
+		m.metr.RecordGasBumpCount(sendState.bumpCount)
+		m.metr.TxConfirmed(receipt)
+		return receipt, nil
+	}
 
 	for {
 		var maybePublished bool
@@ -574,20 +593,14 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 				m.txLogger(tx, false).Warn("TxManager closed, aborting transaction submission")
 				return nil, ErrClosed
 			}
-			if tx, maybePublished = m.publishTx(ctx, tx, sendState); !watched[tx.Hash()] {
-				watched[tx.Hash()] = true
-				wg.Add(1)
-				// A later fee bump changes tx, so each waiter gets its own version.
-				go func(tx *types.Transaction) {
-					defer wg.Done()
-					m.waitForTx(ctx, tx, sendState, receiptChan)
-				}(tx)
-			}
+			tx, maybePublished = m.publishTx(ctx, tx, sendState, watch)
 		}
 		err := sendState.CriticalError()
 		if err != nil {
-			// The nonce may be used by this very transaction, so look for its receipt before giving up.
-			m.queryReceipt(ctx, tx.Hash(), sendState)
+			// The nonce may be used by a version of this very transaction, so look for a receipt before giving up.
+			if receipt := m.findReceipt(ctx, sent, sendState); receipt != nil {
+				return confirmed(receipt)
+			}
 			err = sendState.CriticalError()
 		}
 		if errors.Is(err, ErrMempoolDeadlineExpired) && maybePublished {
@@ -607,18 +620,16 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 			return nil, ctx.Err()
 
 		case receipt := <-receiptChan:
-			m.metr.RecordGasBumpCount(sendState.bumpCount)
-			m.metr.TxConfirmed(receipt)
-			return receipt, nil
+			return confirmed(receipt)
 		}
 	}
 }
 
 // publishTx publishes the transaction to the transaction pool. If it receives any underpriced errors
-// it will bump the fees and retry.
+// it will bump the fees and retry. It calls watch with each version that it sent.
 // Returns the latest fee bumped tx, and a boolean that is false only if the node cannot have that tx. After an
 // unclear answer, such as a timeout, it may have it.
-func (m *SimpleTxManager) publishTx(ctx context.Context, tx *types.Transaction, sendState *SendState) (*types.Transaction, bool) {
+func (m *SimpleTxManager) publishTx(ctx context.Context, tx *types.Transaction, sendState *SendState, watch func(*types.Transaction)) (*types.Transaction, bool) {
 	l := m.txLogger(tx, true)
 
 	l.Info("Publishing transaction")
@@ -652,6 +663,7 @@ func (m *SimpleTxManager) publishTx(ctx context.Context, tx *types.Transaction, 
 		err := m.backend.SendTransaction(cCtx, tx)
 		cancel()
 		sendState.ProcessSendError(err)
+		watch(tx)
 
 		if err == nil {
 			m.metr.TxPublished("")
@@ -707,7 +719,6 @@ func (m *SimpleTxManager) publishTx(ctx context.Context, tx *types.Transaction, 
 // waitForTx calls waitMined, and then sends the receipt to receiptChan in a non-blocking way if a receipt is found
 // for the transaction. It should be called in a separate goroutine.
 func (m *SimpleTxManager) waitForTx(ctx context.Context, tx *types.Transaction, sendState *SendState, receiptChan chan *types.Receipt) {
-	t := time.Now()
 	// Poll for the transaction to be ready & then send the result to receiptChan
 	receipt, err := m.waitMined(ctx, tx, sendState)
 	if err != nil {
@@ -717,7 +728,6 @@ func (m *SimpleTxManager) waitForTx(ctx context.Context, tx *types.Transaction, 
 	}
 	select {
 	case receiptChan <- receipt:
-		m.metr.RecordTxConfirmationLatency(time.Since(t).Milliseconds())
 	default:
 	}
 }
@@ -737,6 +747,19 @@ func (m *SimpleTxManager) waitMined(ctx context.Context, tx *types.Transaction, 
 			}
 		}
 	}
+}
+
+// findReceipt looks once for the receipt of each version that was sent, and returns the one that has passed the
+// confirmation depth, if any. All queries together take at most the network timeout.
+func (m *SimpleTxManager) findReceipt(ctx context.Context, sent map[common.Hash]time.Time, sendState *SendState) *types.Receipt {
+	ctx, cancel := context.WithTimeout(ctx, m.cfg.NetworkTimeout)
+	defer cancel()
+	for txHash := range sent {
+		if receipt := m.queryReceipt(ctx, txHash, sendState); receipt != nil {
+			return receipt
+		}
+	}
+	return nil
 }
 
 // queryReceipt queries for the receipt and returns the receipt if it has passed the confirmation depth
