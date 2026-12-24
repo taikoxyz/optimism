@@ -587,6 +587,7 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 
 		select {
 		case <-ticker.C:
+			sendState.bumpFees = true
 
 		case <-ctx.Done():
 			return nil, ctx.Err()
