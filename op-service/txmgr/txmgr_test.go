@@ -797,6 +797,106 @@ func TestTxMgrBumpsFeesAfterLostAnswer(t *testing.T) {
 	require.Greater(t, receipt.GasUsed, gasFeeCap.Uint64())
 }
 
+// TestTxMgrFindsReceiptWithoutSendConfirmation asserts that Send returns the receipt of a mined transaction
+// although the node did not confirm that it took that transaction.
+func TestTxMgrFindsReceiptWithoutSendConfirmation(t *testing.T) {
+	t.Parallel()
+
+	answers := map[string]error{
+		"accepted":      nil,
+		"answer lost":   context.DeadlineExceeded,
+		"already known": txpool.ErrAlreadyKnown,
+	}
+	for name, answer := range answers {
+		for minedSend, version := range []string{"first version", "bumped version"} {
+			t.Run(name+"/"+version, func(t *testing.T) {
+				t.Parallel()
+
+				// The transaction is sent again before the first look for its receipt.
+				cfg := configWithNumConfs(1)
+				cfg.ResubmissionTimeout.Store(int64(100 * time.Millisecond))
+				cfg.ReceiptQueryInterval = 150 * time.Millisecond
+				h := newTestHarnessWithConfig(t, cfg)
+
+				var mined common.Hash
+				sends := 0
+				h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+					if mined != (common.Hash{}) {
+						return core.ErrNonceTooLow
+					}
+					sends++
+					if sends <= minedSend {
+						return nil
+					}
+					mined = tx.Hash()
+					h.backend.mine(&mined, tx.GasFeeCap(), nil)
+					return answer
+				})
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				receipt, err := h.mgr.Send(ctx, h.createTxCandidate())
+				require.NoError(t, err)
+				require.Equal(t, mined, receipt.TxHash)
+			})
+		}
+	}
+}
+
+// TestTxMgrAbortsWhenNonceIsUsed asserts that Send gives up when another transaction used its nonce, also when
+// the node's first answer was lost.
+func TestTxMgrAbortsWhenNonceIsUsed(t *testing.T) {
+	t.Parallel()
+
+	for name, first := range map[string]error{"first send": core.ErrNonceTooLow, "after a lost answer": context.DeadlineExceeded} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := configWithNumConfs(1)
+			cfg.ResubmissionTimeout.Store(int64(100 * time.Millisecond))
+			h := newTestHarnessWithConfig(t, cfg)
+			answer := first
+			h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+				err := answer
+				answer = core.ErrNonceTooLow
+				return err
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := h.mgr.Send(ctx, h.createTxCandidate())
+			require.ErrorIs(t, err, core.ErrNonceTooLow)
+		})
+	}
+}
+
+// TestTxMgrWaitsForVersionReplacedAtOnce asserts that Send returns the receipt of a version that the next one
+// replaced right after its send. The race detector sees when both share a variable.
+func TestTxMgrWaitsForVersionReplacedAtOnce(t *testing.T) {
+	t.Parallel()
+
+	cfg := configWithNumConfs(1)
+	cfg.ResubmissionTimeout.Store(int64(100 * time.Millisecond))
+	h := newTestHarnessWithConfig(t, cfg)
+
+	var first common.Hash
+	h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
+		if first == (common.Hash{}) {
+			first = tx.Hash()
+			time.Sleep(150 * time.Millisecond) // the timer fires during the send
+			return nil
+		}
+		h.backend.mine(&first, tx.GasFeeCap(), nil)
+		return nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	receipt, err := h.mgr.Send(ctx, h.createTxCandidate())
+	require.NoError(t, err)
+	require.Equal(t, first, receipt.TxHash)
+}
+
 // TestTxMgrOnlyOnePublicationSucceeds asserts that the tx manager will return a
 // receipt so long as at least one of the publications is able to succeed with a
 // simulated failure.
