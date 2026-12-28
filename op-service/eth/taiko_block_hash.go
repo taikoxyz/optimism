@@ -15,6 +15,9 @@ import (
 )
 
 const (
+	// maxCompressedTxListBytes is the maximum compressed size that the driver accepts for the
+	// transactions list in a preconfirmation block.
+	maxCompressedTxListBytes = MaxBlobDataSize * MaxBlobsPerBlobTx
 	// maxTxListBytes is the maximum decompressed size of the transactions list in a preconfirmation block.
 	maxTxListBytes = 8 * 1024 * 1024
 	// maxBlockTransactions is the most transactions that fit in a Taiko block, at 21,000 gas each:
@@ -26,7 +29,7 @@ const (
 // types.EmptyRequestsHash of the op-geth version in go.mod still has the value of an earlier draft.
 var emptyRequestsHash = common.Hash(sha256.Sum256(nil))
 
-// MatchesBlockHash reports whether the fields of a Taiko Uzen preconfirmation envelope hash to its
+// MatchesBlockHash reports whether the fields of a Taiko Unzen preconfirmation envelope hash to its
 // block hash. It is also false for an envelope without the execution roots, or with a transaction
 // that the block dropped, so false does not prove that the envelope was altered.
 func (envelope *ExecutionPayloadEnvelope) MatchesBlockHash() bool {
@@ -71,6 +74,9 @@ func (envelope *ExecutionPayloadEnvelope) MatchesBlockHash() bool {
 // decodeTxList returns the binary encodings of the transactions in a zlib-compressed RLP list, or
 // false if no block can hold the list.
 func decodeTxList(compressed []byte) (rawTransactions, bool) {
+	if len(compressed) > maxCompressedTxListBytes {
+		return nil, false
+	}
 	r, err := zlib.NewReader(bytes.NewReader(compressed))
 	if err != nil {
 		return nil, false
@@ -95,9 +101,12 @@ func decodeTxList(compressed []byte) (rawTransactions, bool) {
 		if err != nil {
 			return nil, false
 		}
-		// A legacy transaction is an RLP list, and its binary encoding includes the list header.
 		if kind == rlp.List {
+			// The binary encoding of a legacy transaction includes the list header.
 			tx = items[:len(items)-len(rest)]
+		} else if len(tx) == 0 || tx[0] > 0x7f {
+			// A byte string holds a typed transaction, which starts with a type up to 0x7f.
+			return nil, false
 		}
 		txs = append(txs, tx)
 		items = rest

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
 )
@@ -77,9 +78,33 @@ func TestMatchesBlockHash(t *testing.T) {
 	}
 }
 
+// The hash check rejects each list that the driver rejects, also one with the right transactions.
+func TestDecodeTxListRejectsListsThatTheDriverCannotDecode(t *testing.T) {
+	legacyTx, err := types.NewTx(&types.LegacyTx{V: common.Big1, R: common.Big1, S: common.Big1}).MarshalBinary()
+	require.NoError(t, err)
+
+	valid, err := rlp.EncodeToBytes([]rlp.RawValue{legacyTx})
+	require.NoError(t, err)
+	txs, ok := decodeTxList(compress(t, valid))
+	require.True(t, ok)
+	require.Equal(t, rawTransactions{legacyTx}, txs)
+
+	inByteString, err := rlp.EncodeToBytes([]Data{legacyTx})
+	require.NoError(t, err)
+	_, ok = decodeTxList(compress(t, inByteString))
+	require.False(t, ok)
+
+	_, ok = decodeTxList(append(compress(t, valid), make([]byte, maxCompressedTxListBytes)...))
+	require.False(t, ok)
+}
+
 func TestDecodeTxListLimits(t *testing.T) {
 	list := func(items int) []byte {
-		txList, err := rlp.EncodeToBytes(make([]Data, items))
+		txs := make([]Data, items)
+		for i := range txs {
+			txs[i] = Data{types.DynamicFeeTxType, 0}
+		}
+		txList, err := rlp.EncodeToBytes(txs)
 		require.NoError(t, err)
 		return txList
 	}
