@@ -466,7 +466,7 @@ func BuildPreconfBlocksResponseValidator(
 			return pubsub.ValidationReject
 		}
 
-		if res := verifyBlockResponseSignature(log, cfg, runCfg, id, envelope.Signature[:], envelope.ExecutionPayload.BlockHash.Bytes()); res == pubsub.ValidationReject {
+		if res := verifyBlockResponseSignature(log, cfg, runCfg, id, envelope.Signature[:], envelope.ExecutionPayload.BlockHash.Bytes()); res != pubsub.ValidationAccept {
 			return res
 		}
 

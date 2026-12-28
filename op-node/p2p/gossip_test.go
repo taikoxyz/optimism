@@ -393,12 +393,7 @@ func TestPreconfBlocksResponseValidatorAcceptsSignedBlock(t *testing.T) {
 		if gasUsed != 0 {
 			envelope.ExecutionPayload.GasUsed = eth.Uint64Quantity(gasUsed)
 		}
-		var buf bytes.Buffer
-		_, err := envelope.MarshalSSZ(&buf)
-		require.NoError(t, err)
-		return validator(context.Background(), "peer", &pubsub.Message{
-			Message: &pubsub_pb.Message{Data: snappy.Encode(nil, buf.Bytes())},
-		})
+		return validator(context.Background(), "peer", preconfResponseMessage(t, envelope))
 	}
 
 	for i := uint64(1); i <= maxResponsesAcceptable+1; i++ {
@@ -408,6 +403,39 @@ func TestPreconfBlocksResponseValidatorAcceptsSignedBlock(t *testing.T) {
 		require.Equal(t, pubsub.ValidationAccept, validate(0))
 	}
 	require.Equal(t, pubsub.ValidationIgnore, validate(maxResponsesAcceptable+2))
+}
+
+// CHANGE(taiko): a response is ignored while its signer cannot be checked, even if it matches its block hash.
+func TestPreconfBlocksResponseValidatorIgnoresUncheckedSigner(t *testing.T) {
+	cfg := &rollup.Config{L2ChainID: big.NewInt(167000)}
+	secrets, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	message := preconfResponseMessage(t, createPreconfResponse(t, cfg, secrets))
+
+	for name, runCfg := range map[string]GossipRuntimeConfig{
+		"NoSequencer": &testutils.MockRuntimeConfig{},
+		"NoOperators": &noOperatorsRuntimeConfig{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			validator := BuildPreconfBlocksResponseValidator(testlog.Logger(t, log.LevelCrit), cfg, runCfg, eth.BlockV1)
+			for i := 0; i <= maxResponsesAcceptable+1; i++ {
+				require.Equal(t, pubsub.ValidationIgnore, validator(context.Background(), "peer", message))
+			}
+		})
+	}
+}
+
+// noOperatorsRuntimeConfig is a preconfirmation runtime config with an empty operator list.
+type noOperatorsRuntimeConfig struct{ testutils.MockRuntimeConfig }
+
+func (*noOperatorsRuntimeConfig) P2PSequencerAddresses() []common.Address { return nil }
+
+// preconfResponseMessage encodes a response as a gossip message.
+func preconfResponseMessage(t *testing.T, envelope *eth.ExecutionPayloadEnvelope) *pubsub.Message {
+	var buf bytes.Buffer
+	_, err := envelope.MarshalSSZ(&buf)
+	require.NoError(t, err)
+	return &pubsub.Message{Message: &pubsub_pb.Message{Data: snappy.Encode(nil, buf.Bytes())}}
 }
 
 // createPreconfResponse builds the signed response for a block with one transaction.
