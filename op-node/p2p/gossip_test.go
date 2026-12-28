@@ -2,8 +2,10 @@ package p2p
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"math/big"
@@ -24,8 +26,11 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum/go-ethereum/trie"
 
+	"github.com/holiman/uint256"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsub_pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -372,5 +377,88 @@ func TestBlockValidator(t *testing.T) {
 			res := test.validator(context.TODO(), peerID, message)
 			require.Equal(t, res, test.result)
 		})
+	}
+}
+
+// CHANGE(taiko): the signed block is accepted at any number of responses for its height.
+func TestPreconfBlocksResponseValidatorAcceptsSignedBlock(t *testing.T) {
+	cfg := &rollup.Config{L2ChainID: big.NewInt(167000)}
+	secrets, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	runCfg := &testutils.MockRuntimeConfig{P2PSeqAddress: crypto.PubkeyToAddress(secrets.PublicKey)}
+	validator := BuildPreconfBlocksResponseValidator(testlog.Logger(t, log.LevelCrit), cfg, runCfg, eth.BlockV1)
+
+	validate := func(gasUsed uint64) pubsub.ValidationResult {
+		envelope := createPreconfResponse(t, cfg, secrets)
+		if gasUsed != 0 {
+			envelope.ExecutionPayload.GasUsed = eth.Uint64Quantity(gasUsed)
+		}
+		var buf bytes.Buffer
+		_, err := envelope.MarshalSSZ(&buf)
+		require.NoError(t, err)
+		return validator(context.Background(), "peer", &pubsub.Message{
+			Message: &pubsub_pb.Message{Data: snappy.Encode(nil, buf.Bytes())},
+		})
+	}
+
+	for i := uint64(1); i <= maxResponsesAcceptable+1; i++ {
+		require.Equal(t, pubsub.ValidationAccept, validate(i))
+	}
+	for i := 0; i < 2*maxResponsesAcceptable; i++ {
+		require.Equal(t, pubsub.ValidationAccept, validate(0))
+	}
+	require.Equal(t, pubsub.ValidationIgnore, validate(maxResponsesAcceptable+2))
+}
+
+// createPreconfResponse builds the signed response for a block with one transaction.
+func createPreconfResponse(t *testing.T, cfg *rollup.Config, secrets *ecdsa.PrivateKey) *eth.ExecutionPayloadEnvelope {
+	txs := types.Transactions{types.NewTx(&types.LegacyTx{Gas: 21_000, V: common.Big1, R: common.Big1, S: common.Big1})}
+	requestsHash := sha256.Sum256(nil)
+	header := &types.Header{
+		UncleHash:        types.EmptyUncleHash,
+		Coinbase:         common.Address{1},
+		Root:             common.Hash{2},
+		TxHash:           types.DeriveSha(txs, trie.NewStackTrie(nil)),
+		ReceiptHash:      common.Hash{3},
+		Difficulty:       big.NewInt(4),
+		Number:           big.NewInt(5),
+		GasLimit:         46_000_000,
+		GasUsed:          21_000,
+		Time:             6,
+		Extra:            []byte{7},
+		BaseFee:          big.NewInt(8),
+		WithdrawalsHash:  &types.EmptyWithdrawalsHash,
+		BlobGasUsed:      new(uint64),
+		ExcessBlobGas:    new(uint64),
+		ParentBeaconRoot: new(common.Hash),
+		RequestsHash:     (*common.Hash)(&requestsHash),
+	}
+
+	var txList bytes.Buffer
+	w := zlib.NewWriter(&txList)
+	require.NoError(t, rlp.Encode(w, txs))
+	require.NoError(t, w.Close())
+
+	hash, err := BlockSigningHash(cfg, header.Hash().Bytes())
+	require.NoError(t, err)
+	signature, err := crypto.Sign(hash[:], secrets)
+	require.NoError(t, err)
+
+	return &eth.ExecutionPayloadEnvelope{
+		ExecutionPayload: &eth.ExecutionPayload{
+			FeeRecipient:  header.Coinbase,
+			StateRoot:     eth.Bytes32(header.Root),
+			ReceiptsRoot:  eth.Bytes32(header.ReceiptHash),
+			BlockNumber:   eth.Uint64Quantity(header.Number.Uint64()),
+			GasLimit:      eth.Uint64Quantity(header.GasLimit),
+			GasUsed:       eth.Uint64Quantity(header.GasUsed),
+			Timestamp:     eth.Uint64Quantity(header.Time),
+			ExtraData:     header.Extra,
+			BaseFeePerGas: eth.Uint256Quantity(*uint256.MustFromBig(header.BaseFee)),
+			BlockHash:     header.Hash(),
+			Transactions:  []eth.Data{txList.Bytes()},
+		},
+		HeaderDifficulty: header.Difficulty,
+		Signature:        (*[65]byte)(signature),
 	}
 }
