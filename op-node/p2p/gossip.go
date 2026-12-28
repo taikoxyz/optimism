@@ -496,11 +496,14 @@ func BuildPreconfBlocksResponseValidator(
 			seen = new(seenBlocks)
 			preconfblockLRU.Add(height, seen)
 		}
-		if count, _ := seen.hasSeen(payload.BlockHash); count > maxResponsesAcceptable {
-			log.Warn("seen same block hash too many times in preconf response", "height", payload.BlockNumber)
+		// The signature covers only the block hash. A response whose fields hash to it is the signed
+		// block, so the limit for its height does not apply.
+		if count, _ := seen.hasSeen(payload.BlockHash); count <= maxResponsesAcceptable {
+			seen.markSeen(payload.BlockHash)
+		} else if !envelope.MatchesBlockHash() {
+			log.Warn("seen too many preconf responses at the same height", "height", payload.BlockNumber)
 			return pubsub.ValidationIgnore
 		}
-		seen.markSeen(payload.BlockHash)
 
 		// 9) All good—stash the decoded envelope for later usage
 		message.ValidatorData = &envelope
