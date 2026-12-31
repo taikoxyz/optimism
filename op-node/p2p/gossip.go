@@ -51,7 +51,7 @@ const (
 	defaultBufferSize         = 768  // CHANGE(taiko): change sizes to contants
 	defaultLRUCacheSize       = 1000 // CHANGE(taiko): change sizes to contants
 	expectedSigLen            = 65   // CHANGE(taiko): expected signature length for the sequencer signature
-	maxResponsesAcceptable    = 3    // CHANGE(taiko): max responses acceptable for preconf blocks
+	maxResponsesAcceptable    = 3    // CHANGE(taiko): max end of sequencing requests acceptable per epoch
 )
 
 // Message domains, the msg id function uncompresses to keep data monomorphic,
@@ -420,12 +420,6 @@ func BuildPreconfBlocksResponseValidator(
 	runCfg GossipRuntimeConfig,
 	blockVersion eth.BlockVersion,
 ) pubsub.ValidatorEx {
-	// Seen block hashes per block height
-	preconfblockLRU, err := lru.New[uint64, *seenBlocks](defaultLRUCacheSize)
-	if err != nil {
-		panic(fmt.Errorf("failed to set up block height LRU cache: %w", err))
-	}
-
 	return func(ctx context.Context, id peer.ID, message *pubsub.Message) pubsub.ValidationResult {
 		// 1) Snappy‐length sanity checks
 		outLen, err := snappy.DecodedLen(message.Data)
@@ -489,19 +483,10 @@ func BuildPreconfBlocksResponseValidator(
 			return pubsub.ValidationReject
 		}
 
-		// 8) Deduplicate by block number + hash
-		height := uint64(payload.BlockNumber)
-		seen, ok := preconfblockLRU.Get(height)
-		if !ok {
-			seen = new(seenBlocks)
-			preconfblockLRU.Add(height, seen)
-		}
-		// The signature covers only the block hash. A response whose fields hash to it is the signed
-		// block, so the limit for its height does not apply.
-		if count, _ := seen.hasSeen(payload.BlockHash); count <= maxResponsesAcceptable {
-			seen.markSeen(payload.BlockHash)
-		} else if !envelope.MatchesBlockHash() {
-			log.Warn("seen too many preconf responses at the same height", "height", payload.BlockNumber)
+		// 8) The signature covers only the block hash, so the other fields must hash to it. Nodes that
+		// do not send all the header fields fail this check too, so ignore instead of reject.
+		if !envelope.MatchesBlockHash() {
+			log.Debug("ignoring preconf response that does not match its block hash", "height", payload.BlockNumber, "hash", payload.BlockHash, "peer", id)
 			return pubsub.ValidationIgnore
 		}
 
