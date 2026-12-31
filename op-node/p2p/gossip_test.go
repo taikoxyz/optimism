@@ -380,29 +380,25 @@ func TestBlockValidator(t *testing.T) {
 	}
 }
 
-// CHANGE(taiko): the signed block is accepted at any number of responses for its height.
-func TestPreconfBlocksResponseValidatorAcceptsSignedBlock(t *testing.T) {
+// CHANGE(taiko): only a response that is the signed block is accepted, whatever other responses came first.
+func TestPreconfBlocksResponseValidatorAcceptsOnlySignedBlock(t *testing.T) {
 	cfg := &rollup.Config{L2ChainID: big.NewInt(167000)}
 	secrets, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	runCfg := &testutils.MockRuntimeConfig{P2PSeqAddress: crypto.PubkeyToAddress(secrets.PublicKey)}
 	validator := BuildPreconfBlocksResponseValidator(testlog.Logger(t, log.LevelCrit), cfg, runCfg, eth.BlockV1)
 
-	validate := func(gasUsed uint64) pubsub.ValidationResult {
-		envelope := createPreconfResponse(t, cfg, secrets)
-		if gasUsed != 0 {
-			envelope.ExecutionPayload.GasUsed = eth.Uint64Quantity(gasUsed)
-		}
-		return validator(context.Background(), "peer", preconfResponseMessage(t, envelope))
-	}
+	altered := createPreconfResponse(t, cfg, secrets)
+	altered.ExecutionPayload.GasUsed++
+	atOtherHeight := createPreconfResponse(t, cfg, secrets)
+	atOtherHeight.ExecutionPayload.BlockNumber++
+	signed := createPreconfResponse(t, cfg, secrets)
 
-	for i := uint64(1); i <= maxResponsesAcceptable+1; i++ {
-		require.Equal(t, pubsub.ValidationAccept, validate(i))
+	for i := 0; i < 5; i++ {
+		require.Equal(t, pubsub.ValidationIgnore, validator(context.Background(), "peer", preconfResponseMessage(t, altered)))
+		require.Equal(t, pubsub.ValidationIgnore, validator(context.Background(), "peer", preconfResponseMessage(t, atOtherHeight)))
+		require.Equal(t, pubsub.ValidationAccept, validator(context.Background(), "peer", preconfResponseMessage(t, signed)))
 	}
-	for i := 0; i < 2*maxResponsesAcceptable; i++ {
-		require.Equal(t, pubsub.ValidationAccept, validate(0))
-	}
-	require.Equal(t, pubsub.ValidationIgnore, validate(maxResponsesAcceptable+2))
 }
 
 // CHANGE(taiko): a response is ignored while its signer cannot be checked, even if it matches its block hash.
@@ -418,9 +414,7 @@ func TestPreconfBlocksResponseValidatorIgnoresUncheckedSigner(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			validator := BuildPreconfBlocksResponseValidator(testlog.Logger(t, log.LevelCrit), cfg, runCfg, eth.BlockV1)
-			for i := 0; i <= maxResponsesAcceptable+1; i++ {
-				require.Equal(t, pubsub.ValidationIgnore, validator(context.Background(), "peer", message))
-			}
+			require.Equal(t, pubsub.ValidationIgnore, validator(context.Background(), "peer", message))
 		})
 	}
 }
